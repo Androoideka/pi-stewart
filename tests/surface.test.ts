@@ -25,16 +25,29 @@ class FakeUI implements SurfaceUI {
   status: string | undefined;
   dialogs: Array<{
     title: string;
-    message: string;
+    options: string[];
     signal?: AbortSignal;
-    resolve: (v: boolean) => void;
+    resolve: (v: string | undefined) => void;
+  }> = [];
+  inputs: Array<{
+    title: string;
+    placeholder?: string;
+    signal?: AbortSignal;
+    resolve: (v: string | undefined) => void;
   }> = [];
 
-  confirm(title: string, message: string, opts?: { signal?: AbortSignal }) {
-    return new Promise<boolean>((resolve) => {
-      const d = { title, message, signal: opts?.signal, resolve };
+  select(title: string, options: string[], opts?: { signal?: AbortSignal }) {
+    return new Promise<string | undefined>((resolve) => {
+      const d = { title, options, signal: opts?.signal, resolve };
       this.dialogs.push(d);
-      opts?.signal?.addEventListener("abort", () => resolve(false));
+      opts?.signal?.addEventListener("abort", () => resolve(undefined));
+    });
+  }
+  input(title: string, placeholder?: string, opts?: { signal?: AbortSignal }) {
+    return new Promise<string | undefined>((resolve) => {
+      const d = { title, placeholder, signal: opts?.signal, resolve };
+      this.inputs.push(d);
+      opts?.signal?.addEventListener("abort", () => resolve(undefined));
     });
   }
   // Mirrors the adapter in index.ts: headless sessions get no UI calls.
@@ -48,10 +61,16 @@ class FakeUI implements SurfaceUI {
   get lastDialog() {
     return this.dialogs[this.dialogs.length - 1];
   }
-  async answerLast(approved: boolean): Promise<void> {
+  async answerLast(option: string | undefined): Promise<void> {
     const d = this.lastDialog;
     assert.ok(d, "no open dialog");
-    d.resolve(approved);
+    d.resolve(option);
+    await settle();
+  }
+  async answerLastInput(text: string | undefined): Promise<void> {
+    const d = this.inputs[this.inputs.length - 1];
+    assert.ok(d, "no open input");
+    d.resolve(text);
     await settle();
   }
   note(prefix: string): string {
@@ -122,11 +141,12 @@ test("gate up on connect: snapshot requests become dialogs", async () => {
   const surface = await boot(gate, ui);
   assert.equal(surface.state, "up");
   assert.equal(ui.dialogs.length, 1); // one at a time
-  assert.match(ui.lastDialog.message, /sum-r1/);
+  assert.deepEqual(ui.lastDialog.options, ["Approve", "Deny", "Deny with reason…"]);
+  assert.match(ui.note("sum-r1"), /\$ cmd-r1/); // details as a chat line
   await surface.stop();
 });
 
-test("confirm approves, then the queued dialog opens", async () => {
+test("selector approves, then the queued dialog opens", async () => {
   const gate = new FakeGate();
   const ui = new FakeUI();
   gate.fireUp();
@@ -135,15 +155,73 @@ test("confirm approves, then the queued dialog opens", async () => {
   gate.fireRequested(entry("r2"));
   await settle();
   assert.equal(ui.dialogs.length, 1);
-  assert.match(ui.lastDialog.message, /sum-r1/);
-  await ui.answerLast(true);
-  assert.deepEqual(gate.resolves, [["r1", "approve", "pi-tui"]]);
+  assert.match(ui.note("sum-r1"), /\$ cmd-r1/);
+  await ui.answerLast("Approve");
+  assert.deepEqual(gate.resolves, [["r1", "approve", ""]]);
   assert.equal(ui.dialogs.length, 2);
-  assert.match(ui.lastDialog.message, /sum-r2/);
-  await ui.answerLast(false);
-  assert.deepEqual(gate.resolves, [["r1", "approve", "pi-tui"], ["r2", "deny", "pi-tui"]]);
+  assert.match(ui.note("sum-r2"), /\$ cmd-r2/);
+  await ui.answerLast("Deny");
+  assert.deepEqual(gate.resolves, [["r1", "approve", ""], ["r2", "deny", ""]]);
   assert.match(ui.note("stewart: r1 approved"), /approved/);
   assert.match(ui.note("stewart: r2 denied"), /denied/);
+  await surface.stop();
+});
+
+test("deny with reason: the reason is recorded", async () => {
+  const gate = new FakeGate();
+  const ui = new FakeUI();
+  gate.fireUp();
+  const surface = await boot(gate, ui);
+  gate.fireRequested(entry("r1"));
+  await settle();
+  await ui.answerLast("Deny with reason…");
+  assert.equal(ui.inputs.length, 1); // reason input is open
+  assert.match(ui.inputs[0].placeholder ?? "", /history/);
+  await ui.answerLastInput("risky: touches /etc");
+  assert.deepEqual(gate.resolves, [["r1", "deny", "risky: touches /etc"]]);
+  assert.match(ui.note("stewart: r1 denied"), /denied/);
+  await surface.stop();
+});
+
+test("esc on the selector is a plain deny", async () => {
+  const gate = new FakeGate();
+  const ui = new FakeUI();
+  gate.fireUp();
+  const surface = await boot(gate, ui);
+  gate.fireRequested(entry("r1"));
+  await settle();
+  await ui.answerLast(undefined);
+  assert.deepEqual(gate.resolves, [["r1", "deny", ""]]);
+  assert.equal(ui.inputs.length, 0);
+  await surface.stop();
+});
+
+test("empty reason input is a plain deny", async () => {
+  const gate = new FakeGate();
+  const ui = new FakeUI();
+  gate.fireUp();
+  const surface = await boot(gate, ui);
+  gate.fireRequested(entry("r1"));
+  await settle();
+  await ui.answerLast("Deny with reason…");
+  await ui.answerLastInput("   ");
+  assert.deepEqual(gate.resolves, [["r1", "deny", ""]]);
+  await surface.stop();
+});
+
+test("gate down while the reason input is open: no decision recorded", async () => {
+  const gate = new FakeGate();
+  const ui = new FakeUI();
+  gate.fireUp();
+  const surface = await boot(gate, ui);
+  gate.fireRequested(entry("r1"));
+  await settle();
+  await ui.answerLast("Deny with reason…");
+  assert.equal(ui.inputs.length, 1);
+  gate.fireDown();
+  await settle();
+  assert.equal(gate.resolves.length, 0);
+  assert.equal(ui.inputs[0].signal?.aborted, true);
   await surface.stop();
 });
 
@@ -198,7 +276,7 @@ test("bus dead: warns, retries the reconnect, then picks up requests", async () 
   gate.fireRequested(entry("r9"));
   await settle();
   assert.equal(ui.dialogs.length, 1);
-  assert.match(ui.lastDialog.message, /sum-r9/);
+  assert.match(ui.note("sum-r9"), /\$ cmd-r9/);
   await surface.stop();
 });
 
@@ -213,7 +291,7 @@ test("bus dies mid-dialog: dialog dismissed, no per-request noise", async () => 
   await settle();
   assert.equal(surface.state, "bus-dead");
   assert.equal(ui.lastDialog.signal?.aborted, true);
-  assert.equal(ui.note("could not record decision"), "");
+  assert.equal(ui.note("stewart: could not record"), "");
   await surface.stop();
 });
 
@@ -226,6 +304,7 @@ test("headless: no dialogs, no status", async () => {
   gate.fireRequested(entry("r1"));
   await settle();
   assert.equal(ui.dialogs.length, 0);
+  assert.equal(gate.resolves.length, 0); // no UI -> no decision
   assert.equal(ui.status, undefined);
   await surface.stop();
 });
@@ -251,7 +330,7 @@ test("lost race: gate says no pending request -> resolved elsewhere, no error", 
   gate.fireRequested(entry("r1"));
   await settle();
   gate.resolveFail = "no pending request r1";
-  await ui.answerLast(true);
+  await ui.answerLast("Approve");
   assert.equal(ui.dialogs.length, 1); // no second dialog (only one was tracked)
   assert.match(ui.note("stewart:"), /r1 was resolved elsewhere/);
   assert.ok(!ui.note("stewart:").includes("could not record"));
@@ -266,7 +345,7 @@ test("resolve failure that is not a lost race still warns", async () => {
   gate.fireRequested(entry("r1"));
   await settle();
   gate.resolveFail = "boom";
-  await ui.answerLast(true);
+  await ui.answerLast("Approve");
   assert.match(ui.note("stewart:"), /could not record decision for r1: boom/);
   await surface.stop();
 });

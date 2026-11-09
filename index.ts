@@ -3,7 +3,7 @@
  *
  * When the agent's sandbox asks for elevation (via the stewart agent-shell),
  * the gate registers a request on the session bus. This extension watches
- * the gate and shows a confirm dialog for each pending request, recording
+ * the gate and shows a selector for each pending request, recording
  * the decision with Resolve(). Requests can still be decided from the
  * desktop notification or the hitl CLI; whichever surface wins, the others
  * reconcile.
@@ -22,7 +22,8 @@ export default function stewartExtension(pi: ExtensionAPI): void {
     get hasUI() {
       return c.hasUI;
     },
-    confirm: (title, message, opts) => c.ui.confirm(title, message, opts),
+    select: (title, options, opts) => c.ui.select(title, options, opts),
+    input: (title, placeholder, opts) => c.ui.input(title, placeholder, opts),
     notify: (message, type) => {
       if (c.hasUI) c.ui.notify(message, type);
     },

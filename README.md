@@ -1,8 +1,8 @@
 # pi-stewart
 
 A pi extension that makes the [stewart](research/stewart) hitl gate easy to
-use from the Pi TUI: when the agent's sandbox asks for elevation, a confirm
-dialog appears where you already are — approve or deny with enter/esc.
+use from the Pi TUI: when the agent's sandbox asks for elevation, a selector
+appears where you already are — approve, deny, or deny with a reason.
 
 Requests can still be decided from the desktop notification or the `hitl`
 CLI; whichever surface wins, the others reconcile.
@@ -65,10 +65,10 @@ into the binary, so the runtime needs nothing extra.
 
 ## Behavior
 
-- **Pending request** → a confirm dialog opens (one at a time; the rest
-  queue). `enter` approves, `esc` denies. The decision is recorded with
-  `Resolve(id, decision, "pi-tui")`, so the gate's history shows which
-  surface decided.
+- **Pending request** → a selector opens (one at a time; the rest queue)
+  with the request's summary and command: **Approve**, **Deny**, or
+  **Deny with reason…** — the reason is recorded in the gate's history.
+  `esc` on the selector is a plain deny.
 - **`/stewart`** → the gate's current pending list and recent history.
 - **Status line** → `stewart: n pending — <summary>` in the footer while
   anything is pending.

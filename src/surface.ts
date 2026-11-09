@@ -1,5 +1,5 @@
 /**
- * The TUI surface: turns each pending gate request into a confirm dialog
+ * The TUI surface: turns each pending gate request into a selector dialog
  * (one at a time) and records the decision with Resolve().
  *
  * Fully event-driven — nothing is polled:
@@ -20,11 +20,16 @@ import type { GateClient, GateEntry, Resolution } from "./gate.js";
 
 export interface SurfaceUI {
   readonly hasUI: boolean;
-  confirm(
+  select(
     title: string,
-    message: string,
+    options: string[],
     opts?: { signal?: AbortSignal },
-  ): Promise<boolean>;
+  ): Promise<string | undefined>;
+  input(
+    title: string,
+    placeholder?: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<string | undefined>;
   notify(message: string, type?: "info" | "warning" | "error"): void;
   setStatus(key: string, text: string | undefined): void;
 }
@@ -205,7 +210,7 @@ export class StewartSurface {
     const t = this.tracked.get(r.id);
     if (!t) return;
     this.untrack(r.id);
-    if (t.dialog) t.dialog.abort(); // dismiss; confirm() resolves false
+    if (t.dialog) t.dialog.abort(); // dismiss; select()/input() resolve undefined
     this.ui.notify(
       `stewart: ${r.id} ${r.decision}${r.reason ? ` — ${r.reason}` : ""}`,
       r.decision === "approve" ? "info" : "warning",
@@ -280,18 +285,18 @@ export class StewartSurface {
     this.activeDialogId = id;
     const controller = new AbortController();
     t.dialog = controller;
-    const message = [
-      t.entry.summary,
-      "",
-      `$ ${t.entry.detail}`,
-      "",
-      "↑/↓ select · enter confirms · esc = deny",
-    ].join("\n");
-    let confirmed: Promise<boolean>;
+    // pi's select() has no message slot, so the request details go out as
+    // a chat line just before the selector appears. No key hints anywhere:
+    // pi's selector renders its own footer (navigate/select/cancel).
+    const message = [t.entry.summary, "", `$ ${t.entry.detail}`].join("\n");
+    let chosen: Promise<string | undefined>;
     try {
-      confirmed = this.ui.confirm("Stewart: approval required", message, {
-        signal: controller.signal,
-      });
+      this.ui.notify(message, "info");
+      chosen = this.ui.select(
+        "Stewart: approval required",
+        ["Approve", "Deny", "Deny with reason…"],
+        { signal: controller.signal },
+      );
     } catch (err) {
       this.activeDialogId = null;
       t.dialog = null;
@@ -302,31 +307,75 @@ export class StewartSurface {
       this.pumpDialogs();
       return;
     }
-    void confirmed.then((approved) => {
-      t.dialog = null;
-      if (this.activeDialogId === id) this.activeDialogId = null;
-      if (this.stopped) return;
-      if (controller.signal.aborted) {
-        // Dismissed because the request was resolved elsewhere.
+    void chosen.then(async (choice) => {
+      try {
+        if (this.stopped) {
+          t.dialog = null;
+          return;
+        }
+        if (controller.signal.aborted) {
+          // Dismissed because the request was resolved elsewhere (or the
+          // gate went down): pump the queue, never re-decide.
+          t.dialog = null;
+          if (this.activeDialogId === id) this.activeDialogId = null;
+          this.pumpDialogs();
+          return;
+        }
+        let decision: "approve" | "deny";
+        let reason = "";
+        if (choice === "Approve") {
+          decision = "approve";
+        } else if (choice === "Deny with reason…") {
+          decision = "deny";
+          reason =
+            (await this.ui.input(
+              "Reason for denial",
+              "optional — recorded in the gate's history",
+              { signal: controller.signal },
+            )) ?? "";
+          if (this.stopped || controller.signal.aborted) {
+            // The gate went down (or we stopped) while the reason input
+            // was open: the request is gone, don't re-decide.
+            t.dialog = null;
+            if (this.activeDialogId === id) this.activeDialogId = null;
+            this.pumpDialogs();
+            return;
+          }
+        } else {
+          // "Deny", or Esc on the selector.
+          decision = "deny";
+        }
+        t.dialog = null;
+        if (this.activeDialogId === id) this.activeDialogId = null;
+        void this.answer(id, decision, reason.trim());
+      } catch (err) {
+        t.dialog = null;
+        if (this.activeDialogId === id) this.activeDialogId = null;
+        this.ui.notify(
+          `stewart: could not record decision for ${id}: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+        );
         this.pumpDialogs();
-        return;
       }
-      void this.answer(id, approved);
     });
   }
 
-  private async answer(id: string, approved: boolean): Promise<void> {
+  private async answer(
+    id: string,
+    decision: "approve" | "deny",
+    reason: string,
+  ): Promise<void> {
     const t = this.tracked.get(id);
     if (!t) return; // resolved elsewhere while the user was deciding
     try {
-      // The reason lands in the gate's history and its Resolved signal;
-      // "pi-tui" records which surface made the call (the notification
-      // buttons and the CLI record nothing).
-      await this.gate.resolve(id, approved ? "approve" : "deny", "pi-tui");
+      // The reason lands in the gate's history and its Resolved signal.
+      // Approve and plain deny record nothing; only an annotated deny
+      // carries text.
+      await this.gate.resolve(id, decision, reason);
       this.untrack(id);
       this.ui.notify(
-        `stewart: ${id} ${approved ? "approved" : "denied"}`,
-        approved ? "info" : "warning",
+        `stewart: ${id} ${decision === "approve" ? "approved" : "denied"}`,
+        decision === "approve" ? "info" : "warning",
       );
     } catch (err) {
       this.untrack(id);
