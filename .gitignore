@@ -1,0 +1,15 @@
+# research clones (kept out of this repo)
+/research/
+
+# node
+node_modules/
+dist/
+*.log
+npm-debug.log*
+
+# misc
+.DS_Store
+.env
+
+# stewart sandbox podman dir
+.sandbox/
