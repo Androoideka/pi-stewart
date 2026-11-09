@@ -1,5 +1,5 @@
 {
-  "name": "pi-stewart",
+  "name": "@androoideka/pi-stewart",
   "version": "0.1.0",
   "description": "Pi TUI surface for the stewart hitl gate: approve or deny elevation requests where the agent is.",
   "type": "module",
@@ -12,6 +12,9 @@
     "src",
     "README.md"
   ],
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsx --test tests/surface.test.ts",

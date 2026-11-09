@@ -1,0 +1,85 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: Download stewart release binaries (for E2E)
+        env:
+          STEWART_TOKEN: ${{ secrets.STEWART_READ_TOKEN }}
+        run: |
+          set -uo pipefail
+          REPO=Androoideka/stewart
+          mkdir -p .sandbox/bin
+          auth=()
+          [ -n "${STEWART_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $STEWART_TOKEN")
+          # Fetch through the API, not the github.com download URL: the latter
+          # 302-redirects to release.assets.githubusercontent.com, and curl
+          # drops the Authorization header on cross-host redirects.
+          fetch() {
+            local url="$1" out="$2" attempt
+            for attempt in 1 2 3; do
+              curl -fsSL "${auth[@]}" -H "Accept: application/octet-stream" "$url" -o "$out" && return 0
+              sleep $((attempt * 2))
+            done
+            return 1
+          }
+          release_json="$(curl -fsSL "${auth[@]}" "https://api.github.com/repos/$REPO/releases/latest")" \
+            || { echo "::warning::stewart release not reachable (private repo without STEWART_READ_TOKEN?) — E2E will skip"; exit 0; }
+          ok=1
+          for b in agent-shell hitl-gate hitl sudo-askpass; do
+            asset_id="$(printf '%s' "$release_json" | python3 -c '
+          import json, sys
+          a = next((x for x in json.load(sys.stdin)["assets"] if x["name"] == sys.argv[1]), None)
+          sys.exit(f"release has no asset named {sys.argv[1]!r}") if a is None else print(a["id"])' "$b")" \
+              || { ok=0; break; }
+            fetch "https://api.github.com/repos/$REPO/releases/assets/$asset_id" ".sandbox/bin/$b" || { ok=0; break; }
+          done
+          if [ "$ok" -ne 1 ]; then
+            rm -rf .sandbox/bin
+            echo "::warning::stewart binaries unavailable — E2E will skip"
+          else
+            chmod +x .sandbox/bin/*
+          fi
+      - run: npm run test:e2e
+
+  release:
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: '@androoideka'
+      - run: npm ci
+      - name: Check tag matches package version
+        run: |
+          v="$(node -p "require('./package.json').version")"
+          tag="${GITHUB_REF#refs/tags/}"
+          [ "v$v" = "$tag" ] || { echo "tag $tag does not match package version $v"; exit 1; }
+      - run: npm pack
+      - name: Publish to GitHub Packages
+        run: npm publish
+      - name: Attach tarball to GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: 'pi-stewart-*.tgz'

@@ -17,6 +17,31 @@ CLI; whichever surface wins, the others reconcile.
 
 ## Install
 
+### Via pi / pi-bolt (GitHub Packages)
+
+Published as `@androoideka/pi-stewart` to the GitHub Packages registry
+(private — install access follows the pi-stewart repo).
+
+1. Point npm at the registry for the scope, with a token that has
+   `read:packages` — in `~/.npmrc` (or `~/.pi/agent/npm/.npmrc`):
+
+   ```
+   @androoideka:registry=https://npm.pkg.github.com
+   //npm.pkg.github.com/:_authToken=<PAT>
+   ```
+
+2. Add the package to `~/.pi/agent/settings.json`:
+
+   ```json
+   { "packages": [ "npm:@androoideka/pi-stewart" ] }
+   ```
+
+pi / pi-bolt installs it (with its `dbus-next` dependency) into
+`~/.pi/agent/npm/` and checks the registry for updates. pi-bolt does this
+with its built-in package manager — no system npm needed.
+
+### Manual (no registry)
+
 The extension is a directory with a `package.json` manifest (a `pi.extensions`
 entry pointing at `index.ts`). Drop it into an extensions directory and
 install its one dependency:
@@ -91,7 +116,9 @@ worked around in `src/gate.ts`:
 npm install
 npm run check       # typecheck + unit tests (no bus needed)
 npm run test:e2e    # full lifecycle against a private dbus-daemon
-                    # (skipped when dbus-daemon is not installed)
+                    # (skipped when dbus-daemon or the stewart binaries are
+                    # not available; binaries are looked up in ~/.local/bin,
+                    # .sandbox/bin, target/debug)
 ```
 
 - `src/gate.ts` — the D-Bus client (bus + gate lifecycle, signal delivery).
