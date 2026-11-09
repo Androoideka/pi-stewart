@@ -4,7 +4,9 @@
  * Protocol (stewart's elevation-protocol crate):
  *   org.hitl.elevation @ /elevation
  *     Request(summary, detail) -> id     (blocks until the decision)
- *     List() -> a(sssus)                 rows: [id, summary, detail, ageSecs, status]
+ *     List() -> a(sssts)                 rows: [id, summary, detail, ageSecs, status]
+ *                                         (ageSecs is u64, wire type "t")
+ *     Status(id) -> (bss)                (not used here; the snapshot covers the gap)
  *     Resolve(id, decision, reason)
  *     signal Requested(id, summary, detail)
  *     signal Resolved(id, decision, reason)
@@ -32,6 +34,7 @@ export interface GateEntry {
   id: string;
   summary: string;
   detail: string;
+  /** Seconds since the request was registered (or resolved). */
   ageSecs: number;
   status: string; // "pending" | "approved" | "denied" | "cancelled"
 }
@@ -49,14 +52,14 @@ export class GateError extends Error {
   }
 }
 
-type DecodedEntry = [string, string, string, number, string];
+type DecodedEntry = [string, string, string, number | bigint, string];
 
 /** What the surface needs from the gate (implemented by Gate, faked in tests). */
 export interface GateClient {
   readonly gateUp: boolean;
   /** Connect to the session bus and start watching the gate's name.
-   *  Resolves once the bus is up — even if the gate is not. Rejects only
-   *  if the bus connection itself fails. */
+   *  Resolves once the bus is up — even if the gate is not. Rejects if
+   *  the bus connection fails or dies while connecting. */
   connect(): Promise<void>;
   list(): Promise<GateEntry[]>;
   resolve(id: string, decision: "approve" | "deny", reason: string): Promise<void>;
@@ -79,13 +82,20 @@ type BusMessage = {
   body?: unknown[];
 };
 
+type BusWithMatches = {
+  _addMatch(rule: string): Promise<unknown>;
+};
+
 export class Gate implements GateClient {
   private bus: MessageBus | null = null;
   private iface: ClientInterface | null = null;
   private closed = false;
   private gateUp_ = false;
   private acquiring = false;
+  /** Bumped on every teardown so an in-flight acquire can be invalidated. */
+  private gen = 0;
   private inflight = new Set<(e: Error) => void>();
+  private connectBail: (() => void) | null = null;
   private gateUpCbs = new Set<() => void>();
   private gateDownCbs = new Set<() => void>();
   private busDeadCbs = new Set<() => void>();
@@ -104,23 +114,50 @@ export class Gate implements GateClient {
 
     bus.on("error", () => this.onBusError());
     bus.on("message", (msg: BusMessage) => this.onMessage(msg));
+    // dbus-next forwards the connection's "error" to the bus, but not its
+    // "end": a SIGKILLed bus daemon is a clean EOF, so without this the
+    // bus death would stay silent until the next write. (Private API,
+    // like _addMatch below.)
+    const conn = (bus as unknown as {
+      _connection?: { on(event: string, cb: () => void): unknown };
+    })._connection;
+    conn?.on("end", () => {
+      // only the current connection counts: a late "end" from a replaced
+      // connection (reconnect) must not kill the new one
+      if (this.bus === bus) this.onBusError();
+    });
     // dbus-next's private match-rule API (the same one its proxy
     // interfaces use): subscribe to the bus's NameOwnerChanged.
-    await (
-      bus as unknown as { _addMatch(rule: string): Promise<void> }
-    )._addMatch(NAME_OWNER_CHANGED_MATCH);
-
-    await this.acquire();
+    //
+    // The AddMatch round-trip is raced against the bus dying: if the
+    // connection never comes up, the call would otherwise hang forever
+    // (dbus-next never settles in-flight calls on disconnect) and this
+    // promise would never settle. The "error" event owns the failure
+    // path; the race just makes connect() observe it.
+    const bail = new Promise<void>((r) => {
+      this.connectBail = r;
+    });
+    try {
+      await Promise.race([
+        (bus as unknown as BusWithMatches)._addMatch(NAME_OWNER_CHANGED_MATCH),
+        bail,
+      ]);
+      if (this.closed || this.bus === null) throw new GateError("gate closed");
+      await this.acquire();
+    } finally {
+      this.connectBail = null;
+    }
   }
 
   /** Introspect the gate and subscribe to its signals. */
   private async acquire(): Promise<void> {
     if (this.closed || this.gateUp_ || this.acquiring || !this.bus) return;
     this.acquiring = true;
+    const gen = this.gen;
     try {
       const proxy = await this.bus.getProxyObject(GATE_BUS_NAME, GATE_OBJECT_PATH);
       const iface = proxy.getInterface(GATE_INTERFACE);
-      if (this.closed || this.bus === null) {
+      if (this.closed || this.bus === null || this.gen !== gen) {
         iface.removeAllListeners();
         return;
       }
@@ -133,6 +170,17 @@ export class Gate implements GateClient {
         if (this.iface !== iface) return;
         for (const cb of this.resolvedCbs) cb({ id, decision, reason });
       });
+      // The "newListener" hook above only *issues* the AddMatch calls; make
+      // them active before the gate counts as up, so a Requested signal
+      // cannot land in the gap between the two (the post-up snapshot
+      // covers requests registered while we were down, not this window).
+      const bus = this.bus as unknown as BusWithMatches;
+      await bus._addMatch(this.signalMatchRule("Requested"));
+      await bus._addMatch(this.signalMatchRule("Resolved"));
+      if (this.closed || this.bus === null || this.gen !== gen) {
+        iface.removeAllListeners();
+        return;
+      }
       this.iface = iface;
       this.gateUp_ = true;
       for (const cb of this.gateUpCbs) cb();
@@ -145,6 +193,14 @@ export class Gate implements GateClient {
     }
   }
 
+  /** Same rule string dbus-next's ProxyInterface builds for a signal. */
+  private signalMatchRule(member: string): string {
+    return (
+      `type='signal',sender=${GATE_BUS_NAME},interface='${GATE_INTERFACE}',` +
+      `path='${GATE_OBJECT_PATH}',member='${member}'`
+    );
+  }
+
   private onMessage(msg: BusMessage): void {
     if (msg.sender !== "org.freedesktop.DBus" || msg.member !== "NameOwnerChanged") {
       return;
@@ -155,11 +211,24 @@ export class Gate implements GateClient {
       this.onGateLoss();
     } else if (!this.gateUp_) {
       void this.acquire();
+    } else {
+      // The name moved to a different owner while we were connected (a
+      // real bus always releases before re-acquiring, so this is a
+      // defensive path): re-establish the proxy against the new owner.
+      this.reacquire();
     }
+  }
+
+  private reacquire(): void {
+    this.gen++;
+    this.gateUp_ = false;
+    this.teardownIface();
+    void this.acquire();
   }
 
   private onGateLoss(): void {
     if (!this.gateUp_) return;
+    this.gen++;
     this.gateUp_ = false;
     this.teardownIface();
     this.rejectInflight("gate connection lost");
@@ -167,11 +236,15 @@ export class Gate implements GateClient {
   }
 
   private onBusError(): void {
-    if (this.closed) return;
+    // idempotent: "error" and "end" can both arrive for one death
+    if (this.closed || this.bus === null) return;
+    this.gen++;
     this.gateUp_ = false;
     this.teardownIface();
     this.rejectInflight("bus connection lost");
     this.closeBus();
+    this.connectBail?.();
+    this.connectBail = null;
     for (const cb of this.busDeadCbs) cb();
   }
 
@@ -209,7 +282,8 @@ export class Gate implements GateClient {
       id,
       summary,
       detail,
-      ageSecs,
+      // u64 ("t") decodes to BigInt on modern Node; normalize to number.
+      ageSecs: Number(ageSecs),
       status,
     }));
   }
@@ -241,10 +315,13 @@ export class Gate implements GateClient {
 
   close(): void {
     this.closed = true;
+    this.gen++;
     this.gateUp_ = false;
     this.teardownIface();
     this.rejectInflight("closed");
     this.closeBus();
+    this.connectBail?.();
+    this.connectBail = null;
   }
 
   private closeBus(): void {

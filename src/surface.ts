@@ -319,20 +319,27 @@ export class StewartSurface {
     const t = this.tracked.get(id);
     if (!t) return; // resolved elsewhere while the user was deciding
     try {
-      await this.gate.resolve(id, approved ? "approve" : "deny", "");
+      // The reason lands in the gate's history and its Resolved signal;
+      // "pi-tui" records which surface made the call (the notification
+      // buttons and the CLI record nothing).
+      await this.gate.resolve(id, approved ? "approve" : "deny", "pi-tui");
       this.untrack(id);
       this.ui.notify(
         `stewart: ${id} ${approved ? "approved" : "denied"}`,
         approved ? "info" : "warning",
       );
     } catch (err) {
-      // Lost the race (resolved by the notification/CLI) or the gate went away.
       this.untrack(id);
       if (this.state === "up") {
-        this.ui.notify(
-          `stewart: could not record decision for ${id}: ${err instanceof Error ? err.message : String(err)}`,
-          "warning",
-        );
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("no pending request")) {
+          // Lost the race: the desktop notification or the CLI resolved
+          // the request while the user was deciding. The Resolved signal
+          // has already reported (or will report) the outcome.
+          this.ui.notify(`stewart: ${id} was resolved elsewhere`, "info");
+        } else {
+          this.ui.notify(`stewart: could not record decision for ${id}: ${msg}`, "warning");
+        }
       }
       // otherwise: the gate-down / bus-dead notification already covered it
     }

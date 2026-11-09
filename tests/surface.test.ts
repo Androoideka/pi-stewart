@@ -83,8 +83,10 @@ class FakeGate implements GateClient {
     if (!this.gateUp) throw new Error("gate not up");
     return this.entries;
   }
+  resolveFail: string | null = null;
   async resolve(id: string, decision: "approve" | "deny", reason: string): Promise<void> {
     if (!this.gateUp) throw new Error("gate not up");
+    if (this.resolveFail) throw new Error(this.resolveFail);
     this.resolves.push([id, decision, reason]);
   }
   onGateUp(cb: () => void): void { this.upCbs.add(cb); }
@@ -135,11 +137,11 @@ test("confirm approves, then the queued dialog opens", async () => {
   assert.equal(ui.dialogs.length, 1);
   assert.match(ui.lastDialog.message, /sum-r1/);
   await ui.answerLast(true);
-  assert.deepEqual(gate.resolves, [["r1", "approve", ""]]);
+  assert.deepEqual(gate.resolves, [["r1", "approve", "pi-tui"]]);
   assert.equal(ui.dialogs.length, 2);
   assert.match(ui.lastDialog.message, /sum-r2/);
   await ui.answerLast(false);
-  assert.deepEqual(gate.resolves, [["r1", "approve", ""], ["r2", "deny", ""]]);
+  assert.deepEqual(gate.resolves, [["r1", "approve", "pi-tui"], ["r2", "deny", "pi-tui"]]);
   assert.match(ui.note("stewart: r1 approved"), /approved/);
   assert.match(ui.note("stewart: r2 denied"), /denied/);
   await surface.stop();
@@ -239,4 +241,49 @@ test("stop: closes the gate and aborts open dialogs", async () => {
   assert.equal(gate.closeCalls, 1);
   assert.equal(ui.lastDialog.signal?.aborted, true);
   assert.equal(ui.status, undefined);
+});
+
+test("lost race: gate says no pending request -> resolved elsewhere, no error", async () => {
+  const gate = new FakeGate();
+  const ui = new FakeUI();
+  gate.fireUp();
+  const surface = await boot(gate, ui);
+  gate.fireRequested(entry("r1"));
+  await settle();
+  gate.resolveFail = "no pending request r1";
+  await ui.answerLast(true);
+  assert.equal(ui.dialogs.length, 1); // no second dialog (only one was tracked)
+  assert.match(ui.note("stewart:"), /r1 was resolved elsewhere/);
+  assert.ok(!ui.note("stewart:").includes("could not record"));
+  await surface.stop();
+});
+
+test("resolve failure that is not a lost race still warns", async () => {
+  const gate = new FakeGate();
+  const ui = new FakeUI();
+  gate.fireUp();
+  const surface = await boot(gate, ui);
+  gate.fireRequested(entry("r1"));
+  await settle();
+  gate.resolveFail = "boom";
+  await ui.answerLast(true);
+  assert.match(ui.note("stewart:"), /could not record decision for r1: boom/);
+  await surface.stop();
+});
+
+test("report formats ages for old entries", async () => {
+  const gate = new FakeGate();
+  const ui = new FakeUI();
+  gate.fireUp();
+  const surface = await boot(gate, ui);
+  gate.entries = [
+    { ...entry("r1"), ageSecs: 59 },
+    { ...entry("r2"), ageSecs: 75 },
+    { ...entry("r3"), ageSecs: 3700 },
+  ];
+  const report = await surface.report();
+  assert.match(report, /PENDING r1 \(59s\)/);
+  assert.match(report, /PENDING r2 \(1m\)/);
+  assert.match(report, /PENDING r3 \(1h\)/);
+  await surface.stop();
 });

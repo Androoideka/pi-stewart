@@ -14,7 +14,8 @@
   ],
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test tests/*.test.ts",
+    "test": "tsx --test tests/surface.test.ts",
+    "test:e2e": "tsx --test tests/e2e/gate.test.ts tests/e2e/full-chain.test.ts",
     "check": "npm run typecheck && npm run test"
   },
   "keywords": [
