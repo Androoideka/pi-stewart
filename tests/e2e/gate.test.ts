@@ -165,8 +165,14 @@ test("gate e2e: full lifecycle on a private bus", {
     assert.equal(g.gateUp, false);
     assert.rejects(g.list(), /gate not connected/);
 
-    const fake2 = await withTimeout(startFakeGate());
+    // Register before triggering: the daemon emits NameOwnerChanged the
+    // moment the fake re-acquires the name, and dbus-next does not buffer
+    // signals for listeners registered afterwards. (startFakeGate resolves
+    // only after requestName, so the signal may already be dispatched by
+    // the time an after-the-fact listener is added — a race that flips
+    // with event-loop scheduling.)
     const up = new Promise<void>((r) => g.onGateUp(r));
+    const fake2 = await withTimeout(startFakeGate());
     await withTimeout(up);
     assert.equal(g.gateUp, true);
     fake2.iface.rows = [["r4", "fresh", "fresh", 7n, "pending"]];
