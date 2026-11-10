@@ -1,7 +1,7 @@
 /**
  * Full-chain E2E: the real stewart binaries (hitl-gate daemon + agent-shell
  * caller) against a private dbus-daemon, with the pi-stewart Gate client as
- * the deciding surface. Validates zbus <-> dbus-next interop (introspection,
+ * the deciding surface. Validates zbus <-> @httptoolkit/dbus-native interop (introspection,
  * u64 ages, signals) and the whole protocol: approve, deny, and
  * caller-death cancellation.
  *

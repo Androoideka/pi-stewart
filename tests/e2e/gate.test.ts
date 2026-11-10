@@ -1,8 +1,8 @@
 /**
  * E2E: the Gate client against a real D-Bus session bus (a private
- * dbus-daemon) and a fake org.hitl.elevation service, exercising the full
- * signal-driven lifecycle: connect, snapshot, Requested/Resolved signals,
- * gate down/up, bus death.
+ * dbus-daemon) and a fake org.hitl.elevation service (also on
+ * @httptoolkit/dbus-native), exercising the full signal-driven lifecycle:
+ * connect, snapshot, Requested/Resolved signals, gate down/up, bus death.
  *
  * Skipped when dbus-daemon is not available (the dev container gains it
  * via the Containerfile; `sandbox-provision` then enables this suite).
@@ -13,7 +13,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import dbus from "dbus-next";
+import { createClient } from "@httptoolkit/dbus-native";
+import { EventEmitter } from "node:events";
 import { Gate, type GateEntry, type Resolution } from "../../src/gate.js";
 import { findDbusDaemon } from "./bus.js";
 
@@ -26,16 +27,25 @@ function withTimeout<T>(p: Promise<T>, ms = 5000): Promise<T> {
   ]);
 }
 
-/** A faithful-enough fake of the stewart hitl gate service. */
-class Elevation extends dbus.interface.Interface {
-  rows: Array<[string, string, string, bigint, string]> = [];
-  resolves: Array<[string, string, string]> = [];
-  private sigRequested: [string, string, string] = ["", "", ""];
-  private sigResolved: [string, string, string] = ["", "", ""];
+/** The interface descriptor the fake exports (same wire shape as the
+ *  real gate: age is u64, "t"). */
+const ELEVATION_IFACE = {
+  name: "org.hitl.elevation",
+  methods: {
+    List: ["", "a(sssts)"],
+    Resolve: ["sss", ""],
+  },
+  signals: {
+    Requested: ["sss"],
+    Resolved: ["sss"],
+  },
+};
 
-  constructor() {
-    super("org.hitl.elevation");
-  }
+/** A faithful-enough fake of the stewart hitl gate service.
+ *  exportInterface monkey-patches obj.emit to send the signal. */
+class Elevation extends EventEmitter {
+  rows: Array<[string, string, string, number, string]> = [];
+  resolves: Array<[string, string, string]> = [];
 
   List(): unknown[] {
     return this.rows;
@@ -44,48 +54,36 @@ class Elevation extends dbus.interface.Interface {
     this.resolves.push([id, decision, reason]);
     this.rows = this.rows.filter((r) => r[0] !== id);
   }
-  Requested(): [string, string, string] {
-    return this.sigRequested;
-  }
-  Resolved(): [string, string, string] {
-    return this.sigResolved;
-  }
   emitRequested(id: string, summary: string, detail: string): void {
-    this.sigRequested = [id, summary, detail];
-    this.Requested();
+    this.emit("Requested", id, summary, detail);
   }
   emitResolved(id: string, decision: string, reason: string): void {
-    this.sigResolved = [id, decision, reason];
-    this.Resolved();
+    this.emit("Resolved", id, decision, reason);
   }
 }
 
-(Elevation as unknown as {
-  configureMembers(m: {
-    methods: Record<string, { inSignature?: string; outSignature?: string }>;
-    signals: Record<string, { signature: string }>;
-  }): void;
-}).configureMembers({
-  methods: {
-    // Same signatures as the real gate: age is u64 ("t").
-    List: { outSignature: "a(sssts)" },
-    Resolve: { inSignature: "sss" },
-  },
-  signals: {
-    Requested: { signature: "sss" },
-    Resolved: { signature: "sss" },
-  },
-});
-
-function startFakeGate(): Promise<{ bus: dbus.MessageBus; iface: Elevation }> {
+/** The slice of the library's MessageBus the fake needs (beyond the
+ *  package's own types). */
+type FakeBus = {
+  connection: {
+    once(event: "connect" | "error", cb: (err?: Error) => void): unknown;
+  };
+  exportInterface(obj: object, path: string, iface: object): void;
+  requestName(name: string, flags: number): Promise<unknown>;
+  disconnect(): Promise<void>;
+};
+function startFakeGate(): Promise<{ bus: FakeBus; iface: Elevation }> {
   return new Promise((resolve, reject) => {
-    const bus = dbus.sessionBus();
-    bus.once("error", reject);
-    bus.once("connect", async () => {
+    const bus = createClient({}) as unknown as FakeBus;
+    bus.connection.once("error", reject);
+    bus.connection.once("connect", async () => {
       try {
+        // Faithful to the OLD hitl-gate: take the name before exporting
+        // the object, so the client's transient-introspection retry is
+        // exercised (the current gate exports first).
         await bus.requestName("org.hitl.elevation", 0);
         const iface = new Elevation();
-        bus.export("/elevation", iface);
+        bus.exportInterface(iface, "/elevation", ELEVATION_IFACE);
         resolve({ bus, iface });
       } catch (e) {
         reject(e);
@@ -124,8 +122,8 @@ test("gate e2e: full lifecycle on a private bus", {
   await t.test("connects, sees the gate up, decodes the snapshot (u64 age -> number)", async () => {
     gate = new Gate();
     fake.iface.rows = [
-      ["r1", "sudo apt install foo", "sudo apt install foo", 42n, "pending"],
-      ["r2", "old approved", "old approved", 3700n, "approved"],
+      ["r1", "sudo apt install foo", "sudo apt install foo", 42, "pending"],
+      ["r2", "old approved", "old approved", 3700, "approved"],
     ];
     await withTimeout(gate.connect());
     assert.equal(gate.gateUp, true);
@@ -166,16 +164,16 @@ test("gate e2e: full lifecycle on a private bus", {
     assert.rejects(g.list(), /gate not connected/);
 
     // Register before triggering: the daemon emits NameOwnerChanged the
-    // moment the fake re-acquires the name, and dbus-next does not buffer
-    // signals for listeners registered afterwards. (startFakeGate resolves
-    // only after requestName, so the signal may already be dispatched by
-    // the time an after-the-fact listener is added — a race that flips
-    // with event-loop scheduling.)
+    // moment the fake re-acquires the name, and the bus's signals emitter
+    // does not buffer for listeners registered afterwards. (startFakeGate
+    // resolves only after requestName, so the signal may already be
+    // dispatched by the time an after-the-fact listener is added — a race
+    // that flips with event-loop scheduling.)
     const up = new Promise<void>((r) => g.onGateUp(r));
     const fake2 = await withTimeout(startFakeGate());
     await withTimeout(up);
     assert.equal(g.gateUp, true);
-    fake2.iface.rows = [["r4", "fresh", "fresh", 7n, "pending"]];
+    fake2.iface.rows = [["r4", "fresh", "fresh", 7, "pending"]];
     const entries = await withTimeout(g.list());
     assert.deepEqual(entries.map((e) => e.id), ["r4"]);
   });

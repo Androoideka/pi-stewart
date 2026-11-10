@@ -1,6 +1,6 @@
 {
   "name": "@androoideka/pi-stewart",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Pi TUI surface for the stewart hitl gate: approve or deny elevation requests where the agent is.",
   "type": "module",
   "main": "./index.ts",
@@ -38,7 +38,7 @@
     "@earendil-works/pi-coding-agent": ">=1.0.0 <2.0.0"
   },
   "dependencies": {
-    "dbus-next": "^0.10.2"
+    "@httptoolkit/dbus-native": "^0.1.5"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.5.0",
