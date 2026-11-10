@@ -60,6 +60,11 @@ export class StewartSurface {
   private gateDownNotified = false;
   private busDeadNotified = false;
   private opts: Required<SurfaceOptions>;
+  /** Decisions we sent but whose method reply has not landed yet. The
+   *  gate emits Resolved before replying to Resolve, so the signal for
+   *  our own decision usually arrives first: matching it here stops the
+   *  signal handler from reporting what answer() is about to report. */
+  private pendingDecisions = new Map<string, { decision: "approve" | "deny"; reason: string }>();
 
   constructor(gate: GateClient, ui: SurfaceUI, opts: SurfaceOptions = {}) {
     this.gate = gate;
@@ -207,6 +212,10 @@ export class StewartSurface {
   }
 
   private handleResolved(r: Resolution): void {
+    const own = this.pendingDecisions.get(r.id);
+    if (own && own.decision === r.decision && own.reason === r.reason) {
+      return; // echo of our own decision; answer() reports the outcome
+    }
     const t = this.tracked.get(r.id);
     if (!t) return;
     this.untrack(r.id);
@@ -367,6 +376,7 @@ export class StewartSurface {
   ): Promise<void> {
     const t = this.tracked.get(id);
     if (!t) return; // resolved elsewhere while the user was deciding
+    this.pendingDecisions.set(id, { decision, reason });
     try {
       // The reason lands in the gate's history and its Resolved signal.
       // Approve and plain deny record nothing; only an annotated deny
@@ -391,6 +401,8 @@ export class StewartSurface {
         }
       }
       // otherwise: the gate-down / bus-dead notification already covered it
+    } finally {
+      this.pendingDecisions.delete(id);
     }
     this.updateStatus();
     this.pumpDialogs();

@@ -1,6 +1,6 @@
 {
   "name": "@androoideka/pi-stewart",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pi TUI surface for the stewart hitl gate: approve or deny elevation requests where the agent is.",
   "type": "module",
   "main": "./index.ts",

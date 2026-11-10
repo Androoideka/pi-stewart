@@ -107,6 +107,9 @@ class FakeGate implements GateClient {
     if (!this.gateUp) throw new Error("gate not up");
     if (this.resolveFail) throw new Error(this.resolveFail);
     this.resolves.push([id, decision, reason]);
+    // The real gate emits Resolved before replying to the method; keep
+    // that ordering so the double-report path is exercised.
+    this.fireResolved({ id, decision, reason });
   }
   onGateUp(cb: () => void): void { this.upCbs.add(cb); }
   onGateDown(cb: () => void): void { this.downCbs.add(cb); }
@@ -180,6 +183,20 @@ test("deny with reason: the reason is recorded", async () => {
   await ui.answerLastInput("risky: touches /etc");
   assert.deepEqual(gate.resolves, [["r1", "deny", "risky: touches /etc"]]);
   assert.match(ui.note("stewart: r1 denied"), /denied/);
+  await surface.stop();
+});
+
+test("own decision: the Resolved signal does not double-report", async () => {
+  const gate = new FakeGate();
+  const ui = new FakeUI();
+  gate.fireUp();
+  const surface = await boot(gate, ui);
+  gate.fireRequested(entry("r1"));
+  await settle();
+  await ui.answerLast("Deny with reason…");
+  await ui.answerLastInput("because");
+  const lines = ui.notifications.filter(([m]) => m.startsWith("stewart: r1"));
+  assert.deepEqual(lines, [["stewart: r1 denied", "warning"]]);
   await surface.stop();
 });
 
